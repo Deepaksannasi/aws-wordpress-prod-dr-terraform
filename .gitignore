@@ -1,0 +1,44 @@
+# Terraform working directories
+**/.terraform/*
+
+# Terraform state files
+*.tfstate
+*.tfstate.*
+
+# Terraform variable files
+*.tfvars
+*.tfvars.json
+!*.tfvars.example
+
+# Terraform plan files
+*.tfplan
+tfplan
+
+# Terraform override files
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# Crash logs
+crash.log
+crash.*.log
+
+# Credentials and private keys
+.env
+.env.*
+*.pem
+*.key
+*.ppk
+.aws/
+
+# Database backups
+*.sql
+*.sql.gz
+
+# Log files
+*.log
+
+# Terraform CLI configuration
+.terraformrc
+terraform.rc

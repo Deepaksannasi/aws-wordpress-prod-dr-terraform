@@ -1,0 +1,849 @@
+#!/bin/bash
+
+set -Eeuo pipefail
+umask 077
+
+# ==================================================
+# Logging configuration
+# ==================================================
+
+exec > >(tee -a /var/log/wordpress-install.log) 2>&1
+
+trap 'echo "WordPress bootstrap failed at line $LINENO"' ERR
+
+echo "Starting WordPress installation"
+
+# Remove any previous completion marker
+rm -f /var/log/wordpress-install-complete
+
+
+# ==================================================
+# Terraform template variables
+# ==================================================
+
+AWS_REGION="${aws_region}"
+SERVER_ROLE="${server_role}"
+
+DB_HOST="${db_address}"
+DB_PORT="${db_port}"
+DB_NAME="${db_name}"
+DB_SECRET_ARN="${db_secret_arn}"
+
+DOMAIN_NAME="${domain_name}"
+
+export AWS_DEFAULT_REGION="$AWS_REGION"
+export AWS_PAGER=""
+export AWS_RETRY_MODE="standard"
+export AWS_MAX_ATTEMPTS="5"
+
+# Validate server role
+case "$SERVER_ROLE" in
+    prod|dr)
+        ;;
+    *)
+        echo "ERROR: Invalid server role"
+        exit 1
+        ;;
+esac
+
+
+# ==================================================
+# Install required packages
+# ==================================================
+
+dnf install -y \
+    httpd \
+    php8.3 \
+    php8.3-fpm \
+    php8.3-mysqlnd \
+    php8.3-gd \
+    php8.3-mbstring \
+    php8.3-xml \
+    php8.3-intl \
+    php8.3-opcache \
+    mariadb105 \
+    jq \
+    wget \
+    tar \
+    gzip \
+    openssl \
+    cronie \
+    policycoreutils \
+    util-linux \
+    logrotate \
+    ca-certificates
+
+if ! command -v aws >/dev/null 2>&1; then
+    dnf install -y awscli-2
+fi
+
+
+# ==================================================
+# Enable required services
+# ==================================================
+
+systemctl enable --now php-fpm
+systemctl enable --now crond
+systemctl enable --now amazon-ssm-agent
+
+
+# ==================================================
+# Prepare secure working directories
+# ==================================================
+
+WORK_DIR=$(mktemp -d /run/wordpress-bootstrap.XXXXXX)
+
+trap 'rm -rf "$WORK_DIR"' EXIT
+
+install -d \
+    -o root \
+    -g apache \
+    -m 0750 \
+    /etc/wordpress
+
+install -d \
+    -o root \
+    -g apache \
+    -m 0755 \
+    /var/www/html
+
+
+# ==================================================
+# Download Amazon RDS CA certificate bundle
+# ==================================================
+
+wget --https-only \
+    -O /etc/wordpress/rds-ca-bundle.pem \
+    https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem
+
+chown root:apache /etc/wordpress/rds-ca-bundle.pem
+chmod 640 /etc/wordpress/rds-ca-bundle.pem
+
+
+# ==================================================
+# Configure system CA trust
+# ==================================================
+
+install -m 0644 \
+    /etc/wordpress/rds-ca-bundle.pem \
+    /etc/pki/ca-trust/source/anchors/aws-rds-ca-bundle.pem
+
+update-ca-trust extract
+
+# Remove the previous global PHP CA override
+rm -f /etc/php.d/99-wordpress-rds.ini
+
+
+# ==================================================
+# Retrieve database master credentials
+# ==================================================
+
+echo "Retrieving database credentials"
+
+SECRET_JSON=""
+
+for ATTEMPT in $(seq 1 30)
+do
+    if SECRET_JSON=$(aws secretsmanager get-secret-value \
+        --secret-id "$DB_SECRET_ARN" \
+        --query SecretString \
+        --output text)
+    then
+        break
+    fi
+
+    echo "Waiting for database secret access"
+    sleep 10
+done
+
+if [ -z "$SECRET_JSON" ]; then
+    echo "Unable to retrieve database secret"
+    exit 1
+fi
+
+MASTER_USER=$(jq -er '.username' <<< "$SECRET_JSON")
+MASTER_PASSWORD=$(jq -er '.password' <<< "$SECRET_JSON")
+
+unset SECRET_JSON
+
+
+# ==================================================
+# Create secure temporary MySQL configuration
+# ==================================================
+
+escape_mysql_option() {
+    local VALUE="$1"
+
+    VALUE=$(printf '%s' "$VALUE" |
+        sed 's/\\/\\\\/g; s/"/\\"/g')
+
+    printf '%s' "$VALUE"
+}
+
+MASTER_CONFIG="$WORK_DIR/master.cnf"
+
+cat > "$MASTER_CONFIG" <<EOF
+[client]
+host=$DB_HOST
+port=$DB_PORT
+user="$(escape_mysql_option "$MASTER_USER")"
+password="$(escape_mysql_option "$MASTER_PASSWORD")"
+protocol=TCP
+connect-timeout=15
+ssl-ca=/etc/wordpress/rds-ca-bundle.pem
+ssl-verify-server-cert
+EOF
+
+chmod 600 "$MASTER_CONFIG"
+
+unset MASTER_PASSWORD
+
+
+# ==================================================
+# Wait for RDS database connectivity
+# ==================================================
+
+echo "Waiting for RDS database connectivity"
+
+DB_READY=false
+
+for ATTEMPT in $(seq 1 60)
+do
+    if mysql \
+        --defaults-extra-file="$MASTER_CONFIG" \
+        -e "SELECT 1;" >/dev/null 2>&1
+    then
+        DB_READY=true
+        break
+    fi
+
+    echo "Waiting for RDS database"
+    sleep 10
+done
+
+if [ "$DB_READY" != "true" ]; then
+    echo "Database connection failed"
+    exit 1
+fi
+
+echo "Database connection successful"
+
+
+# ==================================================
+# Create dedicated WordPress database user
+# ==================================================
+
+WP_DB_USER="wp_app"
+WP_DB_PASSWORD=$(openssl rand -hex 24)
+
+mysql \
+    --defaults-extra-file="$MASTER_CONFIG" <<SQL
+
+CREATE USER IF NOT EXISTS '$WP_DB_USER'@'%'
+IDENTIFIED BY '$WP_DB_PASSWORD';
+
+ALTER USER '$WP_DB_USER'@'%'
+IDENTIFIED BY '$WP_DB_PASSWORD'
+REQUIRE SSL;
+
+GRANT ALL PRIVILEGES ON \`$DB_NAME\`.*
+TO '$WP_DB_USER'@'%';
+
+SQL
+
+echo "Dedicated WordPress database user configured"
+
+rm -f "$MASTER_CONFIG"
+
+
+# ==================================================
+# Download and install WordPress
+# ==================================================
+
+echo "Downloading WordPress"
+
+wget --https-only \
+    -O "$WORK_DIR/wordpress.tar.gz" \
+    https://wordpress.org/latest.tar.gz
+
+tar -xzf "$WORK_DIR/wordpress.tar.gz" \
+    -C "$WORK_DIR"
+
+cp -a "$WORK_DIR/wordpress/." /var/www/html/
+
+
+# ==================================================
+# Generate WordPress authentication salts
+# ==================================================
+
+SALT_FILE="$WORK_DIR/salts.php"
+
+for KEY in \
+    AUTH_KEY \
+    SECURE_AUTH_KEY \
+    LOGGED_IN_KEY \
+    NONCE_KEY \
+    AUTH_SALT \
+    SECURE_AUTH_SALT \
+    LOGGED_IN_SALT \
+    NONCE_SALT
+do
+    printf "define('%s', '%s');\n" \
+        "$KEY" \
+        "$(openssl rand -hex 48)" \
+        >> "$SALT_FILE"
+done
+
+
+# ==================================================
+# Generate wp-config.php
+# ==================================================
+
+cat > /var/www/html/wp-config.php <<EOF
+<?php
+
+define('DB_NAME', '$DB_NAME');
+define('DB_USER', '$WP_DB_USER');
+define('DB_PASSWORD', '$WP_DB_PASSWORD');
+define('DB_HOST', '$DB_HOST:$DB_PORT');
+
+define('DB_CHARSET', 'utf8mb4');
+define('DB_COLLATE', '');
+
+define('MYSQL_CLIENT_FLAGS', MYSQLI_CLIENT_SSL);
+
+define('WP_HOME', 'https://$DOMAIN_NAME');
+define('WP_SITEURL', 'https://$DOMAIN_NAME');
+
+define('DISALLOW_FILE_EDIT', true);
+define('DISALLOW_FILE_MODS', true);
+define('WP_DEBUG', false);
+
+if (
+    isset(\$_SERVER['HTTP_X_FORWARDED_PROTO']) &&
+    \$_SERVER['HTTP_X_FORWARDED_PROTO'] === 'https'
+) {
+    \$_SERVER['HTTPS'] = 'on';
+}
+
+define('FORCE_SSL_ADMIN', true);
+
+EOF
+
+cat "$SALT_FILE" >> /var/www/html/wp-config.php
+
+cat >> /var/www/html/wp-config.php <<'PHP'
+
+$table_prefix = 'wp_';
+
+if (!defined('ABSPATH')) {
+    define('ABSPATH', __DIR__ . '/');
+}
+
+require_once ABSPATH . 'wp-settings.php';
+
+PHP
+
+unset WP_DB_PASSWORD
+
+
+# ==================================================
+# Configure Apache virtual host
+# ==================================================
+
+cat > /etc/httpd/conf.d/wordpress.conf <<EOF
+<VirtualHost *:80>
+
+    ServerName $DOMAIN_NAME
+
+    DocumentRoot /var/www/html
+
+    <Directory /var/www/html>
+        Options -Indexes +FollowSymLinks
+        AllowOverride All
+        Require all granted
+    </Directory>
+
+    <Files "wp-config.php">
+        Require all denied
+    </Files>
+
+    ErrorLog /var/log/httpd/wordpress-error.log
+    CustomLog /var/log/httpd/wordpress-access.log combined
+
+</VirtualHost>
+EOF
+
+chmod 644 /etc/httpd/conf.d/wordpress.conf
+
+
+# ==================================================
+# Configure WordPress rewrite rules
+# ==================================================
+
+cat > /var/www/html/.htaccess <<'EOF'
+# BEGIN WordPress
+
+<IfModule mod_rewrite.c>
+RewriteEngine On
+RewriteBase /
+RewriteRule ^index\.php$ - [L]
+RewriteCond %%{REQUEST_FILENAME} !-f
+RewriteCond %%{REQUEST_FILENAME} !-d
+RewriteRule . /index.php [L]
+</IfModule>
+
+# END WordPress
+EOF
+
+
+# ==================================================
+# Configure file permissions
+# ==================================================
+
+chown -R root:apache /var/www/html
+
+find /var/www/html \
+    -type d \
+    -exec chmod 755 {} \;
+
+find /var/www/html \
+    -type f \
+    ! -name 'wp-config.php' \
+    -exec chmod 644 {} \;
+
+chown root:apache /var/www/html/wp-config.php
+chmod 640 /var/www/html/wp-config.php
+
+install -d \
+    -o apache \
+    -g apache \
+    -m 755 \
+    /var/www/html/wp-content/uploads
+
+chown -R apache:apache \
+    /var/www/html/wp-content/uploads
+
+
+# ==================================================
+# Configure WordPress upload security
+# ==================================================
+
+cat > /etc/httpd/conf.d/wordpress-upload-security.conf <<'EOF'
+
+<Directory "/var/www/html/wp-content/uploads">
+
+    AllowOverride None
+
+    Options -Indexes -ExecCGI
+
+    <FilesMatch "(?i)\.(php[0-9]*|phtml|phar|phps)(\.|$)">
+        Require all denied
+    </FilesMatch>
+
+</Directory>
+
+<FilesMatch "^(\.env.*|\.git.*|wp-config\.php.*)$">
+    Require all denied
+</FilesMatch>
+
+<DirectoryMatch "(^|/)\.git(/|$)">
+    Require all denied
+</DirectoryMatch>
+
+EOF
+
+chown root:root \
+    /etc/httpd/conf.d/wordpress-upload-security.conf
+
+chmod 644 \
+    /etc/httpd/conf.d/wordpress-upload-security.conf
+
+echo "WordPress upload security configured"
+
+
+# ==================================================
+# Configure DR standby application protection
+# ==================================================
+
+if [[ "$SERVER_ROLE" == "dr" ]]; then
+
+    cat > /etc/httpd/conf.d/zz-dr-standby.conf <<'EOF'
+
+ErrorDocument 403 "DR application is in standby mode."
+
+<Location "/">
+    Require all denied
+</Location>
+
+<LocationMatch "^/healthy\.html$">
+    Require all granted
+</LocationMatch>
+
+EOF
+
+    chown root:root \
+        /etc/httpd/conf.d/zz-dr-standby.conf
+
+    chmod 644 \
+        /etc/httpd/conf.d/zz-dr-standby.conf
+
+    echo "DR standby application protection configured"
+
+fi
+
+
+# ==================================================
+# Create ALB health check file
+# ==================================================
+
+printf 'healthy\n' > /var/www/html/healthy.html
+
+chown root:root /var/www/html/healthy.html
+chmod 644 /var/www/html/healthy.html
+
+
+# ==================================================
+# SELinux configuration
+# ==================================================
+
+if command -v getenforce >/dev/null 2>&1 &&
+   [ "$(getenforce)" != "Disabled" ]
+then
+
+    setsebool -P httpd_can_network_connect_db on
+
+    if command -v semanage >/dev/null 2>&1; then
+
+        semanage fcontext -a \
+            -t httpd_sys_rw_content_t \
+            '/var/www/html/wp-content/uploads(/.*)?' ||
+
+        semanage fcontext -m \
+            -t httpd_sys_rw_content_t \
+            '/var/www/html/wp-content/uploads(/.*)?'
+
+    fi
+
+    restorecon -RF /var/www/html
+    restorecon -RF /etc/httpd/conf.d
+
+fi
+
+
+# ==================================================
+# Verify Apache and PHP configuration
+# ==================================================
+
+httpd -t
+
+php -l /var/www/html/wp-config.php
+
+systemctl restart php-fpm
+
+systemctl enable --now httpd
+systemctl restart httpd
+
+
+# ==================================================
+# Verify local health check
+# ==================================================
+
+curl --fail --silent \
+    --max-time 10 \
+    http://127.0.0.1/healthy.html
+
+echo "Local health check successful"
+
+
+# ==================================================
+# Verify DR standby protection
+# ==================================================
+
+if [[ "$SERVER_ROLE" == "dr" ]]; then
+
+    DR_HTTP_STATUS=$(curl \
+        --silent \
+        --output /dev/null \
+        --write-out '%%{http_code}' \
+        --max-time 10 \
+        http://127.0.0.1/)
+
+    if [[ "$DR_HTTP_STATUS" != "403" ]]; then
+
+        echo "ERROR: DR standby protection failed"
+        echo "HTTP status: $DR_HTTP_STATUS"
+
+        exit 1
+
+    fi
+
+    echo "DR standby protection verified: HTTP 403"
+
+fi
+
+
+# ==================================================
+# WordPress application bootstrap status
+# ==================================================
+
+echo "WordPress application bootstrap completed"
+echo "Server role: $SERVER_ROLE"
+echo "Domain: $DOMAIN_NAME"
+echo "Database: $DB_NAME"
+
+
+# ==================================================
+# WordPress File Synchronization Setup
+# ==================================================
+
+echo "Configuring WordPress file synchronization"
+
+if ! command -v aws >/dev/null 2>&1; then
+
+    echo "ERROR: AWS CLI is required for synchronization"
+    exit 1
+
+fi
+
+
+# ==================================================
+# Create synchronization directories
+# ==================================================
+
+install -d -m 0750 /opt/wordpress-sync
+install -d -m 0750 /etc/wordpress-sync
+install -d -m 0750 /var/log/wordpress-sync
+
+
+# ==================================================
+# Create environment-specific configuration
+# ==================================================
+
+cat > /etc/wordpress-sync/sync.env <<'EOF'
+AWS_REGION="${aws_region}"
+SERVER_ROLE="${server_role}"
+MEDIA_BUCKET="${media_bucket_name}"
+BACKUP_BUCKET="${backup_bucket_name}"
+EOF
+
+chown root:root /etc/wordpress-sync/sync.env
+chmod 600 /etc/wordpress-sync/sync.env
+
+
+# ==================================================
+# Install file synchronization scripts
+# ==================================================
+
+printf '%s' '${common_script_b64}' | base64 -d \
+    > /opt/wordpress-sync/file-sync-common.sh
+
+printf '%s' '${prod_script_b64}' | base64 -d \
+    > /opt/wordpress-sync/prod-file-sync.sh
+
+printf '%s' '${dr_script_b64}' | base64 -d \
+    > /opt/wordpress-sync/dr-file-sync.sh
+
+printf '%s' '${cron_script_b64}' | base64 -d \
+    > /opt/wordpress-sync/setup-cron.sh
+
+
+# ==================================================
+# Configure script ownership and permissions
+# ==================================================
+
+chown root:root /opt/wordpress-sync/*.sh
+chmod 750 /opt/wordpress-sync/*.sh
+
+
+# ==================================================
+# Validate installed file synchronization scripts
+# ==================================================
+
+for script in /opt/wordpress-sync/*.sh; do
+
+    bash -n "$script"
+
+done
+
+
+# ==================================================
+# WordPress Database Synchronization Setup
+# ==================================================
+
+echo "Configuring WordPress database synchronization"
+
+for utility in aws jq gzip sha256sum flock; do
+
+    if ! command -v "$utility" >/dev/null 2>&1; then
+
+        echo "ERROR: Required utility missing: $utility"
+        exit 1
+
+    fi
+
+done
+
+
+# ==================================================
+# Create protected database state directory
+# ==================================================
+
+install -d \
+    -m 0700 \
+    /var/lib/wordpress-sync/database
+
+
+# ==================================================
+# Create environment-specific database configuration
+# ==================================================
+
+cat > /etc/wordpress-sync/database.env <<'EOF'
+DB_HOST="${db_address}"
+DB_PORT="${db_port}"
+DB_NAME="${db_name}"
+DB_SECRET_ARN="${db_secret_arn}"
+EOF
+
+chown root:root /etc/wordpress-sync/database.env
+chmod 600 /etc/wordpress-sync/database.env
+
+
+# ==================================================
+# Install database synchronization scripts
+# ==================================================
+
+printf '%s' '${db_common_script_b64}' | base64 -d \
+    > /opt/wordpress-sync/db-sync-common.sh
+
+printf '%s' '${db_backup_script_b64}' | base64 -d \
+    > /opt/wordpress-sync/db-backup.sh
+
+printf '%s' '${db_restore_script_b64}' | base64 -d \
+    > /opt/wordpress-sync/db-restore.sh
+
+
+# ==================================================
+# Configure database script permissions
+# ==================================================
+
+chown root:root /opt/wordpress-sync/*.sh
+chmod 750 /opt/wordpress-sync/*.sh
+
+
+# ==================================================
+# Validate all installed scripts
+# ==================================================
+
+for script in /opt/wordpress-sync/*.sh; do
+
+    bash -n "$script"
+
+done
+
+
+# ==================================================
+# Configure DR standby authorization
+# ==================================================
+
+if [[ "$SERVER_ROLE" == "dr" ]]; then
+
+    if [[ ! -f /etc/httpd/conf.d/zz-dr-standby.conf ]]; then
+
+        echo "ERROR: DR standby configuration missing"
+        exit 1
+
+    fi
+
+    touch /etc/wordpress-sync/dr-standby
+
+    chown root:root /etc/wordpress-sync/dr-standby
+    chmod 600 /etc/wordpress-sync/dr-standby
+
+fi
+
+
+# ==================================================
+# Configure initial file synchronization status
+# ==================================================
+
+if [[ "${enable_file_sync}" == "true" ]]; then
+
+    touch /etc/wordpress-sync/ready
+    chmod 600 /etc/wordpress-sync/ready
+
+else
+
+    rm -f /etc/wordpress-sync/ready
+
+fi
+
+
+# ==================================================
+# Configure initial database synchronization status
+# ==================================================
+
+if [[ "${enable_db_sync}" == "true" ]]; then
+
+    touch /etc/wordpress-sync/db-ready
+    chmod 600 /etc/wordpress-sync/db-ready
+
+else
+
+    rm -f /etc/wordpress-sync/db-ready
+
+fi
+
+
+# ==================================================
+# Configure file and database cron jobs
+# ==================================================
+
+/opt/wordpress-sync/setup-cron.sh
+
+echo "File synchronization setup completed"
+echo "Database synchronization setup completed"
+
+
+# ==================================================
+# Final service verification
+# ==================================================
+
+systemctl is-active --quiet httpd
+systemctl is-active --quiet php-fpm
+systemctl is-active --quiet crond
+systemctl is-active --quiet amazon-ssm-agent
+
+curl --fail --silent \
+    --max-time 10 \
+    http://127.0.0.1/healthy.html
+
+
+# ==================================================
+# Mark entire WordPress bootstrap as complete
+# ==================================================
+
+touch /var/log/wordpress-install-complete
+
+chown root:root /var/log/wordpress-install-complete
+chmod 644 /var/log/wordpress-install-complete
+
+
+# ==================================================
+# Final bootstrap summary
+# ==================================================
+
+echo "=================================================="
+echo "WordPress bootstrap completed successfully"
+echo "=================================================="
+echo "Server role: $SERVER_ROLE"
+echo "Domain: $DOMAIN_NAME"
+echo "Database: $DB_NAME"
+echo "Apache: Active"
+echo "PHP-FPM: Active"
+echo "Cron: Active"
+echo "SSM Agent: Active"
+echo "Health check: Passed"
+echo "File synchronization enabled: ${enable_file_sync}"
+echo "Database synchronization enabled: ${enable_db_sync}"
+echo "=================================================="
